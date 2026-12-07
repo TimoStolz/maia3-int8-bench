@@ -1,0 +1,5 @@
+proto/target/
+checkpoints/
+data/*.weights
+results.md
+__pycache__/

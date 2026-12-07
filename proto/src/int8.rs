@@ -1,0 +1,381 @@
+//! int8-Matrixmultiplikation: Gewichte int8 je Ausgabespalte, Eingaben dynamisch int8 je Zeile.
+//! Der Rechenkern wird beim Start gewählt:
+//! - x86_64 mit AVX2: vpmaddubsw + vpmaddwd, Vorzeichen per |a| · sign(w, a) wie in ggml
+//!   (Paare höchstens 2·127·127 = 32258, nie gekappt).
+//! - aarch64 mit dotprod (ARMv8.2+): sdot, vier Produkte je 32-Bit-Spur in einer Instruktion.
+//! - aarch64 ohne dotprod (z. B. Cortex-A53/A72): smull + smlal (zwei k-Vierer, höchstens
+//!   2·2·127·127 = 64516 – passt nicht in i16!) – deshalb je k-Vierer smull, dann sadalp.
+//! - sonst eine einfache Schleife.
+//! Alle Wege rechnen exakt in Ganzzahlen und liefern bitgleiche Ergebnisse.
+//!
+//! Gewichte gepackt als [Spaltenblock je 16][k/4][16 Spalten][4 k]: je k-Vierer 64 Bytes,
+//! vier Bytes der Eingabe werden auf alle Spuren verteilt.
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[allow(dead_code)]
+pub enum Isa {
+    Scalar,
+    Avx2,
+    NeonDot,
+    Neon,
+}
+
+/// Bester Kern dieser CPU; NO_SIMD=1 erzwingt die Schleife, NO_DOTPROD=1 den NEON-Kern ohne sdot.
+pub fn best_isa() -> Isa {
+    static ISA: OnceLock<Isa> = OnceLock::new();
+    *ISA.get_or_init(|| {
+        if std::env::var_os("NO_SIMD").is_some() {
+            return Isa::Scalar;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::env::var_os("NO_AVX2").is_none() && is_x86_feature_detected!("avx2") {
+            return Isa::Avx2;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::env::var_os("NO_DOTPROD").is_none() && std::arch::is_aarch64_feature_detected!("dotprod") {
+                return Isa::NeonDot;
+            }
+            return Isa::Neon;
+        }
+        #[allow(unreachable_code)]
+        Isa::Scalar
+    })
+}
+
+/// Alle Kerne, die auf dieser CPU laufen (für den Selbsttest).
+pub fn available_isas() -> Vec<Isa> {
+    let mut v = vec![Isa::Scalar];
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        v.push(Isa::Avx2);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        v.push(Isa::Neon);
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            v.push(Isa::NeonDot);
+        }
+    }
+    v
+}
+
+pub struct QLinear {
+    pub k: usize,
+    kq: usize, // k/4 aufgerundet
+    pub n: usize,
+    blocks: usize, // n/16 aufgerundet
+    packed: Vec<i8>,
+    scale: Vec<f32>,
+    pub bias: Option<Vec<f32>>,
+}
+
+impl QLinear {
+    /// wt: [k, n] float (Zeile = Eingabe), int8 je Spalte.
+    pub fn new(wt: &[f32], k: usize, n: usize, bias: Option<Vec<f32>>) -> QLinear {
+        let kq = k.div_ceil(4);
+        let blocks = n.div_ceil(16);
+        let mut scale = vec![1f32; n];
+        for j in 0..n {
+            let m = (0..k).map(|i| wt[i * n + j].abs()).fold(0f32, f32::max);
+            if m > 0.0 {
+                scale[j] = m / 127.0;
+            }
+        }
+        let mut packed = vec![0i8; blocks * kq * 64];
+        for i in 0..k {
+            for j in 0..n {
+                let q = (wt[i * n + j] / scale[j]).round().clamp(-127.0, 127.0) as i8;
+                packed[(((j / 16) * kq + i / 4) * 16 + j % 16) * 4 + i % 4] = q;
+            }
+        }
+        QLinear { k, kq, n, blocks, packed, scale, bias }
+    }
+
+    /// Die Gewichte zurückgerechnet als float [k, n] (für „Eingabe float, Gewicht int8“).
+    pub fn dequantized(&self) -> Vec<f32> {
+        let mut wt = vec![0f32; self.k * self.n];
+        for i in 0..self.k {
+            for j in 0..self.n {
+                let q = self.packed[(((j / 16) * self.kq + i / 4) * 16 + j % 16) * 4 + i % 4];
+                wt[i * self.n + j] = q as f32 * self.scale[j];
+            }
+        }
+        wt
+    }
+
+    /// Eingaben je Zeile nach int8, Zeilenlänge 4·kq (Rest mit 0 aufgefüllt).
+    fn quantize_rows(&self, x: &[f32], rows: usize) -> (Vec<i8>, Vec<f32>) {
+        let kp = self.kq * 4;
+        let mut q = vec![0i8; rows * kp];
+        let mut s = vec![1f32; rows];
+        for r in 0..rows {
+            let row = &x[r * self.k..(r + 1) * self.k];
+            let m = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+            if m > 0.0 {
+                s[r] = m / 127.0;
+            }
+            let inv = 1.0 / s[r];
+            for (i, v) in row.iter().enumerate() {
+                q[r * kp + i] = (v * inv).round() as i8;
+            }
+        }
+        (q, s)
+    }
+
+    /// y [rows, n] = x [rows, k] · W (+ bias); `split`: Spaltenblöcke auf zwei Threads.
+    pub fn apply(&self, x: &[f32], rows: usize, split: bool) -> Vec<f32> {
+        self.apply_with(best_isa(), x, rows, split)
+    }
+
+    pub fn apply_with(&self, isa: Isa, x: &[f32], rows: usize, split: bool) -> Vec<f32> {
+        let (q, s) = self.quantize_rows(x, rows);
+        let mut y = vec![0f32; rows * self.n];
+        let yp = Ptr(y.as_mut_ptr());
+        if split && self.blocks >= 2 && rows * self.k * self.n >= (1 << 18) {
+            let half = self.blocks / 2;
+            rayon::join(|| self.blocks_range(isa, &q, &s, rows, yp, 0, half),
+                        || self.blocks_range(isa, &q, &s, rows, yp, half, self.blocks));
+        } else {
+            self.blocks_range(isa, &q, &s, rows, yp, 0, self.blocks);
+        }
+        y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_range(&self, isa: Isa, q: &[i8], s: &[f32], rows: usize, y: Ptr, from: usize, to: usize) {
+        let kp = self.kq * 4;
+        let mut acc4 = [[0i32; 16]; 4];
+        let mut acc1 = [[0i32; 16]; 1];
+        for b in from..to {
+            let w = &self.packed[b * self.kq * 64..(b + 1) * self.kq * 64];
+            let mut r = 0;
+            while r < rows {
+                let a = &q[r * kp..];
+                if rows - r >= 4 {
+                    kernel::<4>(isa, a, kp, w, self.kq, &mut acc4);
+                    self.store(&acc4, r, b, s, y);
+                    r += 4;
+                } else {
+                    kernel::<1>(isa, a, kp, w, self.kq, &mut acc1);
+                    self.store(&acc1, r, b, s, y);
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    fn store<const MR: usize>(&self, acc: &[[i32; 16]; MR], r: usize, b: usize, s: &[f32], y: Ptr) {
+        for (dr, row) in acc.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let j = b * 16 + c;
+                if j >= self.n {
+                    break;
+                }
+                let mut out = *v as f32 * s[r + dr] * self.scale[j];
+                if let Some(bias) = &self.bias {
+                    out += bias[j];
+                }
+                unsafe { *y.0.add((r + dr) * self.n + j) = out };
+            }
+        }
+    }
+}
+
+/// acc[r][c] = Σ_k a[r·kp + k] · w[k, c] für einen Spaltenblock (16 Spalten).
+fn kernel<const MR: usize>(isa: Isa, a: &[i8], kp: usize, w: &[i8], kq: usize, acc: &mut [[i32; 16]; MR]) {
+    assert!(a.len() >= (MR - 1) * kp + kq * 4 && w.len() >= kq * 64);
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { kernel_avx2::<MR>(a.as_ptr(), kp, w.as_ptr(), kq, acc) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::NeonDot => unsafe { kernel_neon_dot::<MR>(a.as_ptr(), kp, w.as_ptr(), kq, acc) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => {
+            // 8 Akkumulatoren je Zeile: höchstens zwei Zeilen zugleich, sonst gehen die Register aus
+            for r in (0..MR).step_by(2) {
+                if r + 1 < MR {
+                    let mut two = [[0i32; 16]; 2];
+                    unsafe { kernel_neon::<2>(a.as_ptr().add(r * kp), kp, w.as_ptr(), kq, &mut two) };
+                    acc[r] = two[0];
+                    acc[r + 1] = two[1];
+                } else {
+                    let mut one = [[0i32; 16]; 1];
+                    unsafe { kernel_neon::<1>(a.as_ptr().add(r * kp), kp, w.as_ptr(), kq, &mut one) };
+                    acc[r] = one[0];
+                }
+            }
+        }
+        _ => kernel_scalar::<MR>(a, kp, w, kq, acc),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ptr(*mut f32);
+unsafe impl Send for Ptr {}
+unsafe impl Sync for Ptr {}
+
+fn kernel_scalar<const MR: usize>(a: &[i8], kp: usize, w: &[i8], kq: usize, acc: &mut [[i32; 16]; MR]) {
+    for (r, row) in acc.iter_mut().enumerate() {
+        *row = [0; 16];
+        for kk in 0..kq {
+            for c in 0..16 {
+                for t in 0..4 {
+                    row[c] += a[r * kp + kk * 4 + t] as i32 * w[(kk * 16 + c) * 4 + t] as i32;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn kernel_avx2<const MR: usize>(a: *const i8, kp: usize, w: *const i8, kq: usize, out: &mut [[i32; 16]; MR]) {
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut acc0 = [_mm256_setzero_si256(); MR];
+        let mut acc1 = [_mm256_setzero_si256(); MR];
+        for kk in 0..kq {
+            let w0 = _mm256_loadu_si256(w.add(kk * 64) as *const __m256i);
+            let w1 = _mm256_loadu_si256(w.add(kk * 64 + 32) as *const __m256i);
+            for r in 0..MR {
+                let av = _mm256_set1_epi32((a.add(r * kp + kk * 4) as *const i32).read_unaligned());
+                let aa = _mm256_abs_epi8(av);
+                let p0 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w0, av));
+                let p1 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w1, av));
+                acc0[r] = _mm256_add_epi32(acc0[r], _mm256_madd_epi16(p0, ones));
+                acc1[r] = _mm256_add_epi32(acc1[r], _mm256_madd_epi16(p1, ones));
+            }
+        }
+        for r in 0..MR {
+            _mm256_storeu_si256(out[r].as_mut_ptr() as *mut __m256i, acc0[r]);
+            _mm256_storeu_si256(out[r].as_mut_ptr().add(8) as *mut __m256i, acc1[r]);
+        }
+    }
+}
+
+/// sdot: Spur i von vdotq_s32(acc, w, a) addiert w[4i..4i+4]·a[4i..4i+4]. Ein 16-Byte-Gewichtsvektor
+/// hält 4 Spalten × 4 k, die Eingabe wird als 4-Byte-Gruppe auf alle Spuren verteilt.
+/// Vier Vektoren = 16 Spalten; bei MR = 4 belegen die Akkumulatoren 16 der 32 Register.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn kernel_neon_dot<const MR: usize>(a: *const i8, kp: usize, w: *const i8, kq: usize, out: &mut [[i32; 16]; MR]) {
+    // vdotq_s32 ist in Rust noch unstabil (stdarch_neon_dotprod) – daher sdot als Inline-Assembler.
+    // Lane-Form: „sdot acc.4s, w.16b, a.4b[L]“ nimmt die 4-Byte-Gruppe L aus a für alle Spuren,
+    // so deckt eine 16-Byte-Ladung der Eingabe vier k-Vierer ab.
+    macro_rules! sdot_lane {
+        ($acc:expr, $w:expr, $a:expr, $lane:literal) => {
+            core::arch::asm!(concat!("sdot {acc:v}.4s, {w:v}.16b, {a:v}.4b[", $lane, "]"),
+                acc = inout(vreg) $acc, w = in(vreg) $w, a = in(vreg) $a,
+                options(pure, nomem, nostack, preserves_flags))
+        };
+    }
+    macro_rules! step {
+        ($acc:ident, $wp:expr, $av:expr, $lane:literal) => {{
+            let wp = $wp;
+            let (w0, w1, w2, w3) = (vld1q_s8(wp), vld1q_s8(wp.add(16)), vld1q_s8(wp.add(32)), vld1q_s8(wp.add(48)));
+            for r in 0..MR {
+                sdot_lane!($acc[r][0], w0, $av[r], $lane);
+                sdot_lane!($acc[r][1], w1, $av[r], $lane);
+                sdot_lane!($acc[r][2], w2, $av[r], $lane);
+                sdot_lane!($acc[r][3], w3, $av[r], $lane);
+            }
+        }};
+    }
+    unsafe {
+        let mut acc = [[vdupq_n_s32(0); 4]; MR];
+        let mut kk = 0;
+        while kk + 4 <= kq {
+            let mut av = [vdupq_n_s8(0); MR];
+            for r in 0..MR {
+                av[r] = vld1q_s8(a.add(r * kp + kk * 4));
+            }
+            step!(acc, w.add(kk * 64), av, "0");
+            step!(acc, w.add(kk * 64 + 64), av, "1");
+            step!(acc, w.add(kk * 64 + 128), av, "2");
+            step!(acc, w.add(kk * 64 + 192), av, "3");
+            kk += 4;
+        }
+        while kk < kq {
+            let mut av = [vdupq_n_s8(0); MR];
+            for r in 0..MR {
+                av[r] = vreinterpretq_s8_s32(vdupq_n_s32((a.add(r * kp + kk * 4) as *const i32).read_unaligned()));
+            }
+            step!(acc, w.add(kk * 64), av, "0");
+            kk += 1;
+        }
+        for r in 0..MR {
+            for v in 0..4 {
+                vst1q_s32(out[r].as_mut_ptr().add(4 * v), acc[r][v]);
+            }
+        }
+    }
+}
+
+/// Ohne sdot: smull (8 × i8·i8 → i16) für je zwei Spalten × 4 k, dann sadalp (Paare → i32 addieren).
+/// Akkumulator j hält [c2j: k0+k1, c2j: k2+k3, c2j+1: k0+k1, c2j+1: k2+k3]; am Ende addp.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn kernel_neon<const MR: usize>(a: *const i8, kp: usize, w: *const i8, kq: usize, out: &mut [[i32; 16]; MR]) {
+    unsafe {
+        let mut acc = [[vdupq_n_s32(0); 8]; MR];
+        for kk in 0..kq {
+            let wp = w.add(kk * 64);
+            let wv = [vld1q_s8(wp), vld1q_s8(wp.add(16)), vld1q_s8(wp.add(32)), vld1q_s8(wp.add(48))];
+            for r in 0..MR {
+                let av = vreinterpretq_s8_s32(vdupq_n_s32((a.add(r * kp + kk * 4) as *const i32).read_unaligned()));
+                let al = vget_low_s8(av);
+                for v in 0..4 {
+                    acc[r][2 * v] = vpadalq_s16(acc[r][2 * v], vmull_s8(vget_low_s8(wv[v]), al));
+                    acc[r][2 * v + 1] = vpadalq_s16(acc[r][2 * v + 1], vmull_high_s8(wv[v], av));
+                }
+            }
+        }
+        for r in 0..MR {
+            for v in 0..4 {
+                vst1q_s32(out[r].as_mut_ptr().add(4 * v), vpaddq_s32(acc[r][2 * v], acc[r][2 * v + 1]));
+            }
+        }
+    }
+}
+
+/// Jeder verfügbare Kern muss bitgleich mit der Schleife rechnen – auch bei krummen Größen.
+pub fn selftest() {
+    let mut seed = 0x2545F4914F6CDD1Du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    };
+    let isas = available_isas();
+    println!("Kerne auf dieser CPU: {isas:?}, gewählt: {:?}", best_isa());
+    let mut cases = 0;
+    for &(k, n) in &[(1, 1), (3, 5), (4, 16), (7, 17), (64, 64), (96, 257), (130, 33), (256, 1024), (1023, 31)] {
+        for rows in [1, 2, 3, 4, 5, 7, 8, 64] {
+            let wt: Vec<f32> = (0..k * n).map(|_| rnd() as f32).collect();
+            // Ausreißer erzwingen ±127 in Gewichten und Eingaben
+            let mut x: Vec<f32> = (0..rows * k).map(|_| rnd() as f32 * 3.0).collect();
+            x[0] = -50.0;
+            let lin = QLinear::new(&wt, k, n, None);
+            let reference = lin.apply_with(Isa::Scalar, &x, rows, false);
+            for &isa in &isas[1..] {
+                for split in [false, true] {
+                    let y = lin.apply_with(isa, &x, rows, split);
+                    if y != reference {
+                        let bad = y.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                        panic!("{isa:?} weicht ab: k={k} n={n} rows={rows} split={split}: {bad} Werte");
+                    }
+                }
+            }
+            cases += 1;
+        }
+    }
+    println!("Selbsttest bestanden: {cases} Größen, alle Kerne bitgleich mit der Schleife");
+}

@@ -1,0 +1,93 @@
+name: bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        # ARM (Neoverse N2, dotprod) – und zum Einordnen ein x86-Runner der gleichen Klasse
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU
+        run: |
+          lscpu
+          grep -m1 -E '^(Features|flags)' /proc/cpuinfo
+          nproc
+
+      - name: Checkpoints aus dem Cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: checkpoints
+          key: maia3-${{ hashFiles('models.txt') }}
+
+      - name: Checkpoints laden (Hugging Face, Prüfsumme)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p checkpoints
+          grep -v '^#' models.txt | while read -r key heads repo rev file sha _; do
+            curl -fsSL --retry 3 -o "checkpoints/$file" "https://huggingface.co/$repo/resolve/$rev/$file"
+            echo "$sha  checkpoints/$file" | sha256sum -c -
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Gewichte umwandeln (bitgleich mit lokal erzeugten)
+        run: |
+          pip install --quiet numpy
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          grep -v '^#' models.txt | while read -r key heads repo rev file sha wsha; do
+            python export_weights.py "checkpoints/$file" "$heads" "data/$key.weights"
+            echo "$wsha  data/$key.weights" | sha256sum -c -
+          done
+
+      - name: Rust
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Bauen
+        working-directory: proto
+        run: cargo build --release --locked
+
+      - name: Selbsttest (jeder Kern bitgleich mit der Schleife)
+        run: proto/target/release/proto selftest
+
+      - name: Messen
+        run: |
+          {
+            echo "## ${{ matrix.os }}"
+            echo
+            echo '```'
+            lscpu | grep -E 'Model name|Vendor|^CPU\(s\)|MHz'
+            proto/target/release/proto selftest | head -1
+            echo '```'
+            echo
+            bash bench.sh proto/target/release/proto data 3
+          } | tee results.md
+          cat results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.os }}
+          path: results.md
