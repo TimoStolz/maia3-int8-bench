@@ -143,9 +143,9 @@ impl Linear {
     fn quantize(&mut self) {
         self.q = Some(int8::QLinear::new(&self.wt, self.inp, self.out, self.bias.clone()));
     }
-    /// int8, Eingaben mit einer Skala je 32er-Block.
-    fn quantize_grouped(&mut self) {
-        self.q = Some(int8::QLinear::grouped(&self.wt, self.inp, self.out, self.bias.clone(), 32));
+    /// int8, Eingaben mit einer Skala je Block von `group` Werten.
+    fn quantize_grouped(&mut self, group: usize) {
+        self.q = Some(int8::QLinear::grouped(&self.wt, self.inp, self.out, self.bias.clone(), group));
     }
     /// Nur die Gewichte int8 (zurückgerechnet), Eingaben float.
     fn quantize_weights(&mut self) {
@@ -485,9 +485,9 @@ fn main() {
     let mut net = Net::new(&w, heads);
     drop(w);
     if precision != "fp32" {
-        // w8a8-b32: alle Eingaben mit Skalen je 32er-Block
-        let all_grouped = precision == "w8a8-b32";
-        let q = |lin: &mut Linear| if all_grouped { lin.quantize_grouped() } else { lin.quantize() };
+        // w8a8-b32/-b64/-b128: alle Eingaben mit Skalen je Block dieser Größe
+        let group: usize = precision.strip_prefix("w8a8-b").and_then(|g| g.parse().ok()).unwrap_or(0);
+        let q = |lin: &mut Linear| if group > 0 { lin.quantize_grouped(group) } else { lin.quantize() };
         q(&mut net.proj_board);
         q(&mut net.gab);
         for l in &mut net.layers {
@@ -500,7 +500,8 @@ fn main() {
             match precision {
                 "w8a8" => l.ff2.quantize(),
                 "w8a8-ff2f" => l.ff2.quantize_weights(),
-                "w8a8-ff2b" | "w8a8-b32" => l.ff2.quantize_grouped(),
+                "w8a8-ff2b" => l.ff2.quantize_grouped(32),
+                _ if group > 0 => l.ff2.quantize_grouped(group),
                 other => panic!("Genauigkeit? {other}"),
             }
         }

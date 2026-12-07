@@ -10,7 +10,7 @@ echo "| Modell | Threads | Kern | Genauigkeit | ms/Frage (Median) | Läufe | Top
 echo "|---|---|---|---|---|---|---|"
 for key in 5m 23m; do
   for mode in 1 own2; do
-    for precision in fp32 w8a8 w8a8-ff2f w8a8-b32; do
+    for precision in fp32 w8a8 w8a8-b32 w8a8-b64 w8a8-b128; do
       kernels="auto"
       [[ $precision != fp32 && $(uname -m) == aarch64 ]] && kernels="auto no-dotprod"
       for kernel in $kernels; do

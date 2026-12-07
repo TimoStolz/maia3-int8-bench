@@ -34,7 +34,7 @@ pub fn best_isa() -> Isa {
             return Isa::Scalar;
         }
         #[cfg(target_arch = "x86_64")]
-        if std::env::var_os("NO_AVX2").is_none() && is_x86_feature_detected!("avx2") {
+        if std::env::var_os("NO_AVX2").is_none() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             return Isa::Avx2;
         }
         #[cfg(target_arch = "aarch64")]
@@ -53,7 +53,7 @@ pub fn best_isa() -> Isa {
 pub fn available_isas() -> Vec<Isa> {
     let mut v = vec![Isa::Scalar];
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         v.push(Isa::Avx2);
     }
     #[cfg(target_arch = "aarch64")]
@@ -215,17 +215,8 @@ impl QLinear {
     #[inline(always)]
     fn grouped_rows<const MR: usize>(&self, isa: Isa, q: &[i8], s: &[f32], kp: usize, ng: usize, gq: usize,
                                      w: &[i8], r: usize, b: usize, y: Ptr) {
-        let mut acc = [[0i32; 16]; MR];
         let mut facc = [[0f32; 16]; MR];
-        for g in 0..ng {
-            kernel::<MR>(isa, &q[r * kp + g * gq * 4..], kp, &w[g * gq * 64..], gq, &mut acc);
-            for dr in 0..MR {
-                let sc = s[(r + dr) * ng + g];
-                for c in 0..16 {
-                    facc[dr][c] += acc[dr][c] as f32 * sc;
-                }
-            }
-        }
+        kernel_grouped::<MR>(isa, &q[r * kp..], kp, w, gq, ng, &s[r * ng..], &mut facc);
         for (dr, row) in facc.iter().enumerate() {
             for (c, v) in row.iter().enumerate() {
                 let j = b * 16 + c;
@@ -415,6 +406,190 @@ unsafe fn kernel_neon<const MR: usize>(a: *const i8, kp: usize, w: *const i8, kq
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Gruppen-Kerne: je Gruppe (gq k-Vierer) in Ganzzahlen zählen, dann in den Registern nach float
+// wandeln und mit der Skala der Zeile per fma aufaddieren: f = fma(float(summe), skala, f).
+// Gleiche Reihenfolge und fma überall – dadurch bitgleich mit der Schleife.
+// ---------------------------------------------------------------------------------------------
+
+/// out[r][c] = Σ_g s[r·ng + g] · Σ_{k in g} a[r·kp + k] · w[k, c] für einen Spaltenblock.
+#[allow(clippy::too_many_arguments)]
+fn kernel_grouped<const MR: usize>(isa: Isa, a: &[i8], kp: usize, w: &[i8], gq: usize, ng: usize, s: &[f32],
+                                   out: &mut [[f32; 16]; MR]) {
+    let kq = gq * ng;
+    assert!(a.len() >= (MR - 1) * kp + kq * 4 && w.len() >= kq * 64 && s.len() >= (MR - 1) * ng + ng);
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { kernel_avx2_grouped::<MR>(a.as_ptr(), kp, w.as_ptr(), gq, ng, s.as_ptr(), out) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::NeonDot if gq % 4 == 0 => unsafe {
+            kernel_neon_dot_grouped::<MR>(a.as_ptr(), kp, w.as_ptr(), gq, ng, s.as_ptr(), out)
+        },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon | Isa::NeonDot => {
+            // 8 Ganzzahl- und 4 float-Akkumulatoren je Zeile: höchstens zwei Zeilen zugleich
+            for r in (0..MR).step_by(2) {
+                if r + 1 < MR {
+                    let mut two = [[0f32; 16]; 2];
+                    unsafe { kernel_neon_grouped::<2>(a.as_ptr().add(r * kp), kp, w.as_ptr(), gq, ng, s.as_ptr().add(r * ng), &mut two) };
+                    out[r] = two[0];
+                    out[r + 1] = two[1];
+                } else {
+                    let mut one = [[0f32; 16]; 1];
+                    unsafe { kernel_neon_grouped::<1>(a.as_ptr().add(r * kp), kp, w.as_ptr(), gq, ng, s.as_ptr().add(r * ng), &mut one) };
+                    out[r] = one[0];
+                }
+            }
+        }
+        _ => kernel_scalar_grouped::<MR>(a, kp, w, gq, ng, s, out),
+    }
+}
+
+fn kernel_scalar_grouped<const MR: usize>(a: &[i8], kp: usize, w: &[i8], gq: usize, ng: usize, s: &[f32],
+                                          out: &mut [[f32; 16]; MR]) {
+    for (r, row) in out.iter_mut().enumerate() {
+        *row = [0.0; 16];
+        for g in 0..ng {
+            let sc = s[r * ng + g];
+            for c in 0..16 {
+                let mut sum = 0i32;
+                for kk in g * gq..(g + 1) * gq {
+                    for t in 0..4 {
+                        sum += a[r * kp + kk * 4 + t] as i32 * w[(kk * 16 + c) * 4 + t] as i32;
+                    }
+                }
+                row[c] = (sum as f32).mul_add(sc, row[c]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_avx2_grouped<const MR: usize>(a: *const i8, kp: usize, w: *const i8, gq: usize, ng: usize,
+                                               s: *const f32, out: &mut [[f32; 16]; MR]) {
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f0 = [_mm256_setzero_ps(); MR];
+        let mut f1 = [_mm256_setzero_ps(); MR];
+        for g in 0..ng {
+            let mut acc0 = [_mm256_setzero_si256(); MR];
+            let mut acc1 = [_mm256_setzero_si256(); MR];
+            for kk in g * gq..(g + 1) * gq {
+                let w0 = _mm256_loadu_si256(w.add(kk * 64) as *const __m256i);
+                let w1 = _mm256_loadu_si256(w.add(kk * 64 + 32) as *const __m256i);
+                for r in 0..MR {
+                    let av = _mm256_set1_epi32((a.add(r * kp + kk * 4) as *const i32).read_unaligned());
+                    let aa = _mm256_abs_epi8(av);
+                    let p0 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w0, av));
+                    let p1 = _mm256_maddubs_epi16(aa, _mm256_sign_epi8(w1, av));
+                    acc0[r] = _mm256_add_epi32(acc0[r], _mm256_madd_epi16(p0, ones));
+                    acc1[r] = _mm256_add_epi32(acc1[r], _mm256_madd_epi16(p1, ones));
+                }
+            }
+            for r in 0..MR {
+                let sc = _mm256_set1_ps(*s.add(r * ng + g));
+                f0[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc0[r]), sc, f0[r]);
+                f1[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc1[r]), sc, f1[r]);
+            }
+        }
+        for r in 0..MR {
+            _mm256_storeu_ps(out[r].as_mut_ptr(), f0[r]);
+            _mm256_storeu_ps(out[r].as_mut_ptr().add(8), f1[r]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn kernel_neon_dot_grouped<const MR: usize>(a: *const i8, kp: usize, w: *const i8, gq: usize, ng: usize,
+                                                   s: *const f32, out: &mut [[f32; 16]; MR]) {
+    macro_rules! sdot_lane {
+        ($acc:expr, $w:expr, $a:expr, $lane:literal) => {
+            core::arch::asm!(concat!("sdot {acc:v}.4s, {w:v}.16b, {a:v}.4b[", $lane, "]"),
+                acc = inout(vreg) $acc, w = in(vreg) $w, a = in(vreg) $a,
+                options(pure, nomem, nostack, preserves_flags))
+        };
+    }
+    macro_rules! step {
+        ($acc:ident, $wp:expr, $av:expr, $lane:literal) => {{
+            let wp = $wp;
+            let (w0, w1, w2, w3) = (vld1q_s8(wp), vld1q_s8(wp.add(16)), vld1q_s8(wp.add(32)), vld1q_s8(wp.add(48)));
+            for r in 0..MR {
+                sdot_lane!($acc[r][0], w0, $av[r], $lane);
+                sdot_lane!($acc[r][1], w1, $av[r], $lane);
+                sdot_lane!($acc[r][2], w2, $av[r], $lane);
+                sdot_lane!($acc[r][3], w3, $av[r], $lane);
+            }
+        }};
+    }
+    unsafe {
+        let mut f = [[vdupq_n_f32(0.0); 4]; MR];
+        for g in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; MR];
+            let mut kk = g * gq;
+            while kk < (g + 1) * gq {
+                let mut av = [vdupq_n_s8(0); MR];
+                for r in 0..MR {
+                    av[r] = vld1q_s8(a.add(r * kp + kk * 4));
+                }
+                step!(acc, w.add(kk * 64), av, "0");
+                step!(acc, w.add(kk * 64 + 64), av, "1");
+                step!(acc, w.add(kk * 64 + 128), av, "2");
+                step!(acc, w.add(kk * 64 + 192), av, "3");
+                kk += 4;
+            }
+            for r in 0..MR {
+                let sc = vdupq_n_f32(*s.add(r * ng + g));
+                for v in 0..4 {
+                    f[r][v] = vfmaq_f32(f[r][v], vcvtq_f32_s32(acc[r][v]), sc);
+                }
+            }
+        }
+        for r in 0..MR {
+            for v in 0..4 {
+                vst1q_f32(out[r].as_mut_ptr().add(4 * v), f[r][v]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn kernel_neon_grouped<const MR: usize>(a: *const i8, kp: usize, w: *const i8, gq: usize, ng: usize,
+                                               s: *const f32, out: &mut [[f32; 16]; MR]) {
+    unsafe {
+        let mut f = [[vdupq_n_f32(0.0); 4]; MR];
+        for g in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 8]; MR];
+            for kk in g * gq..(g + 1) * gq {
+                let wp = w.add(kk * 64);
+                let wv = [vld1q_s8(wp), vld1q_s8(wp.add(16)), vld1q_s8(wp.add(32)), vld1q_s8(wp.add(48))];
+                for r in 0..MR {
+                    let av = vreinterpretq_s8_s32(vdupq_n_s32((a.add(r * kp + kk * 4) as *const i32).read_unaligned()));
+                    let al = vget_low_s8(av);
+                    for v in 0..4 {
+                        acc[r][2 * v] = vpadalq_s16(acc[r][2 * v], vmull_s8(vget_low_s8(wv[v]), al));
+                        acc[r][2 * v + 1] = vpadalq_s16(acc[r][2 * v + 1], vmull_high_s8(wv[v], av));
+                    }
+                }
+            }
+            for r in 0..MR {
+                let sc = vdupq_n_f32(*s.add(r * ng + g));
+                for v in 0..4 {
+                    let sum = vpaddq_s32(acc[r][2 * v], acc[r][2 * v + 1]);
+                    f[r][v] = vfmaq_f32(f[r][v], vcvtq_f32_s32(sum), sc);
+                }
+            }
+        }
+        for r in 0..MR {
+            for v in 0..4 {
+                vst1q_f32(out[r].as_mut_ptr().add(4 * v), f[r][v]);
+            }
+        }
+    }
+}
+
 /// Jeder verfügbare Kern muss bitgleich mit der Schleife rechnen – auch bei krummen Größen.
 pub fn selftest() {
     let mut seed = 0x2545F4914F6CDD1Du64;
@@ -433,7 +608,7 @@ pub fn selftest() {
             // Ausreißer erzwingen ±127 in Gewichten und Eingaben
             let mut x: Vec<f32> = (0..rows * k).map(|_| rnd() as f32 * 3.0).collect();
             x[0] = -50.0;
-            for group in [0, 32] {
+            for group in [0, 32, 64, 128] {
                 let lin = QLinear::grouped(&wt, k, n, None, group);
                 let reference = lin.apply_with(Isa::Scalar, &x, rows, false);
                 for &isa in &isas[1..] {
