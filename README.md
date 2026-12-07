@@ -22,6 +22,8 @@ schwächere Kerne.
 - `fp32`: alles in float
 - `w8a8`: Gewichte int8 je Ausgabespalte, Eingaben dynamisch int8 je Zeile
 - `w8a8-ff2f`: wie `w8a8`, aber die zweite Feed-Forward-Schicht mit float-Eingaben
+- `w8a8-b32`: wie `w8a8`, aber die Eingaben mit einer Skala je 32er-Block statt je Zeile
+  (wie `Q8_0` in ggml). In der Simulation am genauesten: Verteilungsabstand 0,5 % bei 23M und 79M
 
 ## Ablauf im Workflow
 

@@ -71,6 +71,7 @@ pub struct QLinear {
     kq: usize, // k/4 aufgerundet
     pub n: usize,
     blocks: usize, // n/16 aufgerundet
+    gq: usize,     // k-Vierer je Eingabe-Skala (0 = eine Skala je Zeile)
     packed: Vec<i8>,
     scale: Vec<f32>,
     pub bias: Option<Vec<f32>>,
@@ -79,7 +80,15 @@ pub struct QLinear {
 impl QLinear {
     /// wt: [k, n] float (Zeile = Eingabe), int8 je Spalte.
     pub fn new(wt: &[f32], k: usize, n: usize, bias: Option<Vec<f32>>) -> QLinear {
-        let kq = k.div_ceil(4);
+        QLinear::grouped(wt, k, n, bias, 0)
+    }
+
+    /// Wie `new`, aber die Eingaben bekommen eine Skala je `group` Werte (Vielfaches von 4, 0 = je Zeile).
+    /// k wird dafür mit Nullen auf ein Vielfaches von `group` aufgefüllt.
+    pub fn grouped(wt: &[f32], k: usize, n: usize, bias: Option<Vec<f32>>, group: usize) -> QLinear {
+        assert!(group % 4 == 0);
+        let gq = group / 4;
+        let kq = if gq > 0 { k.div_ceil(group) * gq } else { k.div_ceil(4) };
         let blocks = n.div_ceil(16);
         let mut scale = vec![1f32; n];
         for j in 0..n {
@@ -95,7 +104,7 @@ impl QLinear {
                 packed[(((j / 16) * kq + i / 4) * 16 + j % 16) * 4 + i % 4] = q;
             }
         }
-        QLinear { k, kq, n, blocks, packed, scale, bias }
+        QLinear { k, kq, n, blocks, gq, packed, scale, bias }
     }
 
     /// Die Gewichte zurückgerechnet als float [k, n] (für „Eingabe float, Gewicht int8“).
@@ -110,20 +119,29 @@ impl QLinear {
         wt
     }
 
-    /// Eingaben je Zeile nach int8, Zeilenlänge 4·kq (Rest mit 0 aufgefüllt).
+    /// Skalen je Zeile (1 oder kq/gq Gruppen).
+    fn groups(&self) -> usize {
+        if self.gq > 0 { self.kq / self.gq } else { 1 }
+    }
+
+    /// Eingaben nach int8, Zeilenlänge 4·kq (Rest mit 0 aufgefüllt); eine Skala je Zeile und Gruppe.
     fn quantize_rows(&self, x: &[f32], rows: usize) -> (Vec<i8>, Vec<f32>) {
         let kp = self.kq * 4;
+        let ng = self.groups();
+        let len = if self.gq > 0 { self.gq * 4 } else { self.k };
         let mut q = vec![0i8; rows * kp];
-        let mut s = vec![1f32; rows];
+        let mut s = vec![1f32; rows * ng];
         for r in 0..rows {
             let row = &x[r * self.k..(r + 1) * self.k];
-            let m = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-            if m > 0.0 {
-                s[r] = m / 127.0;
-            }
-            let inv = 1.0 / s[r];
-            for (i, v) in row.iter().enumerate() {
-                q[r * kp + i] = (v * inv).round() as i8;
+            for g in 0..ng {
+                let part = &row[(g * len).min(self.k)..((g + 1) * len).min(self.k)];
+                let m = part.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let sc = if m > 0.0 { m / 127.0 } else { 1.0 };
+                s[r * ng + g] = sc;
+                let inv = 1.0 / sc;
+                for (i, v) in part.iter().enumerate() {
+                    q[r * kp + g * len + i] = (v * inv).round() as i8;
+                }
             }
         }
         (q, s)
@@ -150,6 +168,9 @@ impl QLinear {
 
     #[allow(clippy::too_many_arguments)]
     fn blocks_range(&self, isa: Isa, q: &[i8], s: &[f32], rows: usize, y: Ptr, from: usize, to: usize) {
+        if self.gq > 0 {
+            return self.blocks_range_grouped(isa, q, s, rows, y, from, to);
+        }
         let kp = self.kq * 4;
         let mut acc4 = [[0i32; 16]; 4];
         let mut acc1 = [[0i32; 16]; 1];
@@ -167,6 +188,55 @@ impl QLinear {
                     self.store(&acc1, r, b, s, y);
                     r += 1;
                 }
+            }
+        }
+    }
+
+    /// Mit Gruppen-Skalen: je Gruppe (gq k-Vierer) der Ganzzahl-Kern, dann float skalieren und summieren.
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_range_grouped(&self, isa: Isa, q: &[i8], s: &[f32], rows: usize, y: Ptr, from: usize, to: usize) {
+        let (kp, ng, gq) = (self.kq * 4, self.groups(), self.gq);
+        for b in from..to {
+            let w = &self.packed[b * self.kq * 64..(b + 1) * self.kq * 64];
+            let mut r = 0;
+            while r < rows {
+                if rows - r >= 4 {
+                    self.grouped_rows::<4>(isa, q, s, kp, ng, gq, w, r, b, y);
+                    r += 4;
+                } else {
+                    self.grouped_rows::<1>(isa, q, s, kp, ng, gq, w, r, b, y);
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn grouped_rows<const MR: usize>(&self, isa: Isa, q: &[i8], s: &[f32], kp: usize, ng: usize, gq: usize,
+                                     w: &[i8], r: usize, b: usize, y: Ptr) {
+        let mut acc = [[0i32; 16]; MR];
+        let mut facc = [[0f32; 16]; MR];
+        for g in 0..ng {
+            kernel::<MR>(isa, &q[r * kp + g * gq * 4..], kp, &w[g * gq * 64..], gq, &mut acc);
+            for dr in 0..MR {
+                let sc = s[(r + dr) * ng + g];
+                for c in 0..16 {
+                    facc[dr][c] += acc[dr][c] as f32 * sc;
+                }
+            }
+        }
+        for (dr, row) in facc.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let j = b * 16 + c;
+                if j >= self.n {
+                    break;
+                }
+                let mut out = v * self.scale[j];
+                if let Some(bias) = &self.bias {
+                    out += bias[j];
+                }
+                unsafe { *y.0.add((r + dr) * self.n + j) = out };
             }
         }
     }
@@ -363,18 +433,37 @@ pub fn selftest() {
             // Ausreißer erzwingen ±127 in Gewichten und Eingaben
             let mut x: Vec<f32> = (0..rows * k).map(|_| rnd() as f32 * 3.0).collect();
             x[0] = -50.0;
-            let lin = QLinear::new(&wt, k, n, None);
-            let reference = lin.apply_with(Isa::Scalar, &x, rows, false);
-            for &isa in &isas[1..] {
-                for split in [false, true] {
-                    let y = lin.apply_with(isa, &x, rows, split);
-                    if y != reference {
-                        let bad = y.iter().zip(&reference).filter(|(a, b)| a != b).count();
-                        panic!("{isa:?} weicht ab: k={k} n={n} rows={rows} split={split}: {bad} Werte");
+            for group in [0, 32] {
+                let lin = QLinear::grouped(&wt, k, n, None, group);
+                let reference = lin.apply_with(Isa::Scalar, &x, rows, false);
+                for &isa in &isas[1..] {
+                    for split in [false, true] {
+                        let y = lin.apply_with(isa, &x, rows, split);
+                        if y != reference {
+                            let bad = y.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                            panic!("{isa:?} weicht ab: k={k} n={n} rows={rows} group={group} split={split}: {bad} Werte");
+                        }
                     }
                 }
+                // Gruppen: nahe an float (Fehler höchstens im Bereich der int8-Rundung)
+                if group > 0 {
+                    let deq = lin.dequantized();
+                    for rr in 0..rows {
+                        for j in 0..n {
+                            let exact: f32 = (0..k).map(|i| x[rr * k + i] * deq[i * n + j]).sum();
+                            // je Eingabe höchstens eine halbe Rundungsstufe ihrer Gruppe daneben
+                            let step = |i: usize| {
+                                let g0 = i / group * group;
+                                (g0..(g0 + group).min(k)).map(|t| x[rr * k + t].abs()).fold(0f32, f32::max) / 127.0
+                            };
+                            let bound: f32 = (0..k).map(|i| step(i) * 0.5 * deq[i * n + j].abs()).sum::<f32>() * 1.001 + 1e-4;
+                            assert!((reference[rr * n + j] - exact).abs() <= bound,
+                                    "Gruppen-Ergebnis zu weit weg: k={k} n={n} {} vs {exact}", reference[rr * n + j]);
+                        }
+                    }
+                }
+                cases += 1;
             }
-            cases += 1;
         }
     }
     println!("Selbsttest bestanden: {cases} Größen, alle Kerne bitgleich mit der Schleife");
